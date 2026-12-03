@@ -7,9 +7,12 @@ from typing import Literal
 
 import httpx
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import FastAPI, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import HTMLResponse, RedirectResponse
 
+from firmware.assessment import (
+    MAX_UPLOAD_BYTES, AssessmentError, AssessmentJobs, DeviceAssessment, LocalTopologyExtractor,
+)
 from firmware.cisco import FAMILIES, VERSION
 from firmware.guidance import CiscoGuidance
 from firmware.monitor import Monitor, Store, compare, release_versions, releases
@@ -24,7 +27,10 @@ CATEGORY_LABELS = {
 EVENT_LABELS = {"new_release": "새 릴리스", "document_revision": "문서 개정"}
 
 
-def create_app(database_url=None, poll_seconds=3600, transport=None, groq_key=None, groq_model=DEFAULT_MODEL):
+def create_app(
+    database_url=None, poll_seconds=3600, transport=None, groq_key=None, groq_model=DEFAULT_MODEL,
+    *, topology_dir=None, inventory_dir=None, applicability_file=None, topology_extractor=None,
+):
     @asynccontextmanager
     async def lifespan(app):
         store = Store(database_url)
@@ -35,10 +41,20 @@ def create_app(database_url=None, poll_seconds=3600, transport=None, groq_key=No
             app.state.monitor = monitor
             app.state.guidance = CiscoGuidance(client)
             app.state.summarizer = Summarizer(client, groq_key, groq_model)
+            assessment = DeviceAssessment(
+                monitor, app.state.guidance,
+                topology_extractor if topology_extractor is not None else LocalTopologyExtractor(topology_dir),
+                inventory_dir, applicability_file,
+            )
+            app.state.assessments = AssessmentJobs(assessment.graph)
+            worker = asyncio.create_task(app.state.assessments.run())
             task = asyncio.create_task(monitor.poll(poll_seconds)) if poll_seconds > 0 else None
             try:
                 yield
             finally:
+                worker.cancel()
+                with suppress(asyncio.CancelledError):
+                    await worker
                 if task:
                     task.cancel()
                     with suppress(asyncio.CancelledError):
@@ -47,6 +63,34 @@ def create_app(database_url=None, poll_seconds=3600, transport=None, groq_key=No
                     store.engine.dispose()
 
     app = FastAPI(title="Cisco 펌웨어 모니터", lifespan=lifespan)
+
+    @app.post("/api/analyses", status_code=202)
+    async def upload_topology(request: Request, response: Response, file: UploadFile):
+        try:
+            if not (file.filename or "").lower().endswith(".pkt"):
+                raise HTTPException(422, "pkt_file_required")
+            if file.size is not None and file.size > MAX_UPLOAD_BYTES:
+                raise HTTPException(413, "pkt_file_too_large")
+            packet = await file.read(MAX_UPLOAD_BYTES + 1)
+            if len(packet) > MAX_UPLOAD_BYTES:
+                raise HTTPException(413, "pkt_file_too_large")
+            if not packet:
+                raise HTTPException(422, "pkt_file_empty")
+            try:
+                job = request.app.state.assessments.submit(packet)
+            except AssessmentError as exc:
+                raise HTTPException(503, str(exc)) from exc
+            response.headers["Location"] = f"/api/analyses/{job['id']}"
+            return job
+        finally:
+            await file.close()
+
+    @app.get("/api/analyses/{analysis_id}")
+    async def analysis_status(request: Request, analysis_id: str):
+        job = request.app.state.assessments.jobs.get(analysis_id)
+        if job is None:
+            raise HTTPException(404, "analysis_not_found")
+        return job
 
     @app.get("/api/families")
     def families():
@@ -340,8 +384,18 @@ details{{margin:.6rem 0}} summary{{cursor:pointer}} li{{overflow-wrap:anywhere}}
 
 
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+
+
+def configured_path(name):
+    value = os.getenv(name)
+    return Path(value).expanduser().resolve() if value else None
+
+
 app = create_app(
     os.getenv("FIRMWARE_DATABASE_URL"), float(os.getenv("FIRMWARE_POLL_SECONDS", "3600")),
     groq_key=os.getenv("GROQ_API_KEY") or os.getenv("groq_api_key"),
     groq_model=os.getenv("GROQ_MODEL") or DEFAULT_MODEL,
+    topology_dir=configured_path("FIRMTRACER_TOPOLOGY_DIR"),
+    inventory_dir=configured_path("FIRMTRACER_INVENTORY_DIR"),
+    applicability_file=configured_path("FIRMTRACER_APPLICABILITY_FILE"),
 )
