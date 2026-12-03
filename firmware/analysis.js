@@ -9,6 +9,14 @@ const errorLine = document.querySelector("#error");
 const stages = document.querySelectorAll("[data-stage]");
 const results = document.querySelector("#results");
 const statusLabels = {queued: "대기열에 등록됨", running: "분석 중", completed: "분석 완료", failed: "분석 실패"};
+const reasonLabels = {
+    inventory_not_configured: "실제 장비 인벤토리가 설정되지 않아 운영 버전을 확인할 수 없습니다.",
+    inventory_missing: "이 토폴로지의 인벤토리가 없어 운영 버전을 확인할 수 없습니다.",
+    inventory_device_missing: "이 장비의 인벤토리가 없어 운영 버전을 확인할 수 없습니다.",
+    missing_current_version: "인벤토리에 운영 버전이 없습니다.",
+    archive_compatibility_unverified: "검토된 업데이트 대상과 장비별 이미지 호환성을 확인할 수 없습니다.",
+    simulated_endpoint_no_cisco_firmware: "Packet Tracer의 모의 PC로, Cisco 장비 펌웨어 적용 대상이 아닙니다.",
+};
 let currentJob = null;
 let filename = "";
 
@@ -60,12 +68,14 @@ function showResults(job) {
     const topology = job.stages.load_topology?.topology;
     const devices = job.stages.identify_devices?.identified;
     const assessments = job.stages.assess_devices?.assessments;
+    const collected = job.stages.collect_firmware_evidence?.firmware_evidence ?? [];
     if (!Array.isArray(devices) || !Array.isArray(assessments) ||
         !Array.isArray(topology?.links) || devices.length !== assessments.length) {
         throw new Error("서버의 장비별 결과를 읽을 수 없습니다.");
     }
 
     const deviceById = new Map(devices.map(device => [device?.device_id, device]));
+    const collectedById = new Map(collected.map(row => [row.device_id, row]));
     const cards = document.createDocumentFragment();
     for (const assessment of assessments) {
         const device = deviceById.get(assessment?.device_id);
@@ -77,12 +87,20 @@ function showResults(job) {
         card.className = "device";
         addText(card, "h3", `${device.simulation.name} · ${device.model}`);
         addText(card, "p", assessment.grade);
-        if (assessment.reason) addText(card, "p", `사유 · ${assessment.reason}`);
+        if (assessment.reason) {
+            addText(card, "p", `사유 · ${reasonLabels[assessment.reason] ?? assessment.reason}`);
+        }
         if (assessment.target_version) addText(card, "p", `목표 버전 · ${assessment.target_version}`);
         addText(card, "p", assessment.action);
         const evidence = assessment.evidence;
         addText(card, "p", evidence ? `근거 · ${evidence.text}` : "펌웨어 판정 근거 없음");
         if (evidence?.source) addText(card, "small", evidence.source);
+        for (const fact of collectedById.get(assessment.device_id)?.archive_facts ?? []) {
+            const label = fact.kind === "lifecycle" ? "Cisco 지원 종료 자료" : "Cisco 과거 릴리스 자료";
+            addText(card, "p", `${label} · ${fact.text}`);
+            if (fact.images.length) addText(card, "p", `문서에 기재된 이미지 · ${fact.images.join(", ")}`);
+            addText(card, "small", fact.source);
+        }
         cards.append(card);
     }
     document.querySelector("#topology").textContent =

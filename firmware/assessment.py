@@ -7,7 +7,7 @@ import os
 import re
 import signal
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Annotated, Any, Protocol, TypedDict
 from uuid import uuid4
@@ -17,6 +17,7 @@ from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints, ValidationError, model_validator
 
 from firmware.cisco import VERSION, version_key
+from firmware.model_sources import MODEL_PROFILES
 from firmware.monitor import difference, recommend, releases
 
 MAX_UPLOAD_BYTES = 16 * 1024 * 1024
@@ -197,7 +198,9 @@ class AssessmentState(TypedDict, total=False):
 
 
 def model_key(model):
-    return model.upper().removeprefix("CISCO ")
+    key = " ".join(model.upper().split()).removeprefix("CISCO ")
+    profile = MODEL_PROFILES.get(key)
+    return profile.model if profile else key
 
 
 def device_family(model):
@@ -245,10 +248,13 @@ class DeviceAssessment:
         for device in state["topology"]["devices"]:
             model = model_key(device["model"])
             family = device_family(model)
+            profile = MODEL_PROFILES.get(model)
             observed = inventory.get(device["id"])
             reason = "unsupported_model"
             verified = None
-            if family is not None:
+            if profile and profile.simulated_endpoint:
+                reason = "simulated_endpoint_no_cisco_firmware"
+            elif profile or family is not None:
                 reason = inventory_status
                 if observed is not None:
                     reason = "inventory_model_mismatch"
@@ -256,9 +262,12 @@ class DeviceAssessment:
                         verified = observed.model_dump()
                         reason = "missing_current_version"
                         if observed.current_version:
-                            reason = "invalid_current_version"
-                            if VERSION[family].fullmatch(observed.current_version) and not observed.current_version.endswith(".x"):
-                                reason = None
+                            if profile:
+                                reason = "archive_compatibility_unverified"
+                            else:
+                                reason = "invalid_current_version"
+                                if VERSION[family].fullmatch(observed.current_version) and not observed.current_version.endswith(".x"):
+                                    reason = None
             identified.append({
                 "device_id": device["id"], "model": model, "family": family,
                 "simulation": {"source": state["topology"]["source"], **device},
@@ -287,6 +296,16 @@ class DeviceAssessment:
         return {"firmware_evidence": evidence}
 
     async def collect_device(self, device, rules, rules_status, release_cache):
+        profile = MODEL_PROFILES.get(device["model"])
+        if profile:
+            return {
+                "reason": device["reason"],
+                "firmware_applicability": "not_applicable" if profile.simulated_endpoint else "unverified",
+                "archive_facts": [
+                    {**asdict(fact), "model": profile.model, "provenance": "reviewed_cisco_archive"}
+                    for fact in profile.facts
+                ],
+            }
         if device["reason"]:
             return {"reason": device["reason"]}
         family, model = device["family"], device["model"]

@@ -76,6 +76,20 @@ curl http://127.0.0.1:8000/api/analyses/ANALYSIS_ID
 
 현재 후보 해석 범위는 정확한 모델 행과 후보 한 개로 제한됩니다. Cisco 표에 장비군만 표시되거나 조건이 더 붙은 행, 복수 후보, UCS의 권장 표 부재에서는 목표를 미확정으로 남깁니다. 목표 릴리스의 버전별 항목에서 판정하며, 공유·중간 릴리스 항목과 전체 보안 공지 대조는 후속 검토 범위입니다. 장비 판정 실행 중 외부 통신은 기존 Cisco 문서 조회를 사용합니다.
 
+### 토폴로지 모델별 Cisco 아카이브 근거
+
+`firmware/model_sources.py`에 제품 모델과 확인된 별칭, 공개 Cisco 문서에서 검토한 사실을 등록합니다. 업로드에서 추출된 모델이 일치하면 해당 모델의 사실만 분석 결과의 `archive_facts`와 화면에 표시합니다. 현재 운영 버전이 비어 있어도 이 경로는 오프라인으로 동작합니다. 날짜가 지난 릴리스와 지원 종료는 각각 별도 종류로 기록합니다.
+
+| 토폴로지 모델 | 확인된 공개 근거 | 판정에 필요한 추가 근거 |
+|---|---|---|
+| Cisco 1841 | IOS 12.4(6)XE 이미지 이름 8개, LISP용 15.1XB 트레인의 지원 하드웨어 목록, 1800 ISR 시리즈 지원 종료. [12.4(6)XE](https://www.cisco.com/c/en/us/td/docs/ios/12_4/12_4x/release/notes/rn1841XE.pdf#page=3), [15.1XB](https://www.cisco.com/c/en/us/td/docs/ios/15_1/release/notes/1511xbrn.pdf#page=2), [지원 종료](https://www.cisco.com/c/en/us/support/routers/retired.html) | 실제 운영 버전, 메모리·기능 세트에 맞는 검토된 대상 이미지, 적용 조건 |
+| Catalyst 2950T-24 / WS-C2950T-24 | IOS 12.1(12c)EA1 문서의 정확한 모델과 Enhanced Image(EI) 기능 세트, 2950 시리즈 지원 종료. [IOS 명령 참조](https://www.cisco.com/c/dam/en/us/td/docs/switches/lan/catalyst2955/software/release/12_1_12c_ea1/command/reference/cr2955.pdf#page=11), [지원 종료](https://www.cisco.com/c/en/us/support/switches/retired.html) | 실제 운영 버전, 호환 이미지 파일과 목표 릴리스. EA14 공식 원문 접근이 확인되지 않아 대상 후보로 기록하지 않았습니다. |
+| PC-PT | Packet Tracer 모의 엔드포인트이므로 Cisco 장비 펌웨어 적용 대상이 아닙니다. | 해당 없음 |
+
+이 모델들의 등급은 `판정 보류`입니다. 릴리스 표에 기록된 이미지 이름은 과거 문서에 명시된 이미지 식별자입니다. 실제 운영 버전은 별도 인벤토리가 필요하며, 장비와 목표 이미지 간 호환성 및 적용 검토는 추가로 필요합니다. 제품을 추가할 때는 출처에 정확한 모델과 사실이 함께 근거로 확인되는지 검토한 뒤 프로필을 추가합니다.
+
+후속 Groq 추출을 도입한다면 기존 키와 모델 설정을 재사용하고 별도 명시적 활성화를 둡니다. 관리자가 선정한 공개 Cisco 문서의 제한된 텍스트와 공개 모델 식별자를 입력으로 사용합니다. 문서 식별자와 원문 발췌가 일치하는지, 해당 발췌가 모델과 릴리스의 관계를 직접 뒷받침하는지 검증합니다. 키 미설정, 401, 429 및 검증 실패에는 오프라인 프로필 결과를 사용합니다. 현 분석 경로에서 Groq를 호출하지 않습니다.
+
 ### 업로드 시 로컬 변환기 실행
 
 macOS 또는 Linux에서 서버 시작 전에 `FIRMTRACER_TOPOLOGY_COMMAND`를 실행 파일의 절대 경로와 고정 인자를 담은 JSON 배열로 설정합니다.
@@ -89,7 +103,7 @@ FIRMTRACER_TOPOLOGY_COMMAND='["/absolute/path/to/trusted-converter","--local"]' 
 
 설치된 HSRP 샘플은 승인된 기존 로컬 도구를 연결한 임시 브리지를 통해 사전 내보내기 없이 루프백 HTTP에서 검증했습니다. 샘플의 원본 바이트가 변환기에 들어가 장비 7대와 링크 7개를 반환했습니다. 이 브리지는 해당 샘플의 해시만 허용하며 저장소에 포함되지 않습니다. 임의의 `.pkt`까지 처리하려면 해당 형식을 지원하는 승인된 변환기가 필요합니다. Cisco 공식 ExApp 방식에는 호환되는 Packet Tracer 데스크톱, 승인된 토폴로지 읽기 권한의 ExApp과 `.pta` 메타 파일 및 확인된 로컬 IPC 연결이 필요합니다. Packet Tracer 9.0.1용 토폴로지 ExApp은 이 검증에 사용되지 않았습니다. [Cisco Packet Tracer IPC 도움말](https://tutorials.ptnetacad.net/help/default/ipc.htm)
 
-기본 테스트는 로컬 실행 어댑터의 성공·실패·복구를 확인하고, 지원 모델은 합성 토폴로지·인벤토리와 모의 Cisco 응답으로 검증합니다. 내보내기 경로의 선택 테스트는 설치된 `Hsrp_Simple_Ping_With_Same_Priority.pkt` 경로를 `FIRMTRACER_TEST_HSRP_PKT`에, 해당 파일의 정규화 내보내기 디렉터리를 `FIRMTRACER_TEST_HSRP_EXPORT_DIR`에 설정하고 같은 테스트 명령을 실행합니다. 원본 바이트를 올리고 7개 링크와 7대의 `unsupported_model` 보류를 확인합니다.
+기본 테스트는 로컬 실행 어댑터의 성공·실패·복구, 정확한 모델 매칭, 오프라인 근거 수집을 확인합니다. 기존 장비의 업데이트 판정은 합성 토폴로지·인벤토리와 모의 Cisco 응답으로 검증합니다. 내보내기 경로의 선택 테스트는 설치된 `Hsrp_Simple_Ping_With_Same_Priority.pkt` 경로를 `FIRMTRACER_TEST_HSRP_PKT`에, 해당 파일의 정규화 내보내기 디렉터리를 `FIRMTRACER_TEST_HSRP_EXPORT_DIR`에 설정하고 같은 테스트 명령을 실행합니다. 원본 바이트를 올리고 7개 링크와 모델별 사유를 가진 7대의 보류를 확인합니다.
 
 ## 확장 방향
 

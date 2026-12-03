@@ -134,7 +134,7 @@ class AssessmentTests(unittest.TestCase):
             "feature_missing": "missing_feature_facts",
             "feature_disabled": "feature_conditions_not_met",
             "identity_mismatch": "inventory_model_mismatch",
-            "unsupported": "unsupported_model",
+            "unsupported": "inventory_model_mismatch",
         }
         for device_id, reason in expected.items():
             with self.subTest(device_id=device_id):
@@ -207,7 +207,44 @@ else:
                                      ("failed", "load_topology", error))
             job = self.upload(client)
         self.assertEqual(job["stages"]["load_topology"]["topology"]["source"], "test converter")
-        self.assertEqual(self.results(job)["sw"]["reason"], "unsupported_model")
+        self.assertEqual(self.results(job)["sw"]["reason"], "inventory_not_configured")
+
+    def test_archives_bind_exact_models_without_network_or_upgrade_target(self):
+        models = {
+            "router": "Cisco 1841", "switch": "Cisco Catalyst 2950T-24",
+            "switch_alias": "WS-C2950T-24", "other_switch": "2950-24",
+            "similar_router": "1841-UNKNOWN", "pc": "PC-PT",
+        }
+        self.bundle["devices"] = [
+            {"id": key, "name": key, "model": model} for key, model in models.items()
+        ]
+        self.write(self.topology_file, self.bundle)
+        digest = self.bundle["sha256"]
+        self.write(self.inventory / f"{digest}.json", {"sha256": digest, "devices": {
+            "switch_alias": {"source": INVENTORY_SOURCE, "model": "2950T-24", "current_version": "12.1(12c)EA1"},
+            "pc": {"source": INVENTORY_SOURCE, "model": "PC-PT", "current_version": "12.1(12c)EA1"},
+        }})
+        with TestClient(self.app()) as client:
+            job = self.upload(client)
+        results = self.results(job)
+        self.assertEqual(self.requests, [])
+        collected = {row["device_id"]: row for row in job["stages"]["collect_firmware_evidence"]["firmware_evidence"]}
+        self.assertEqual(set(results), set(models))
+        for result in results.values():
+            self.assertEqual((result["grade"], result["target_version"], result["evidence"]), ("판정 보류", None, None))
+        router = collected["router"]["archive_facts"]
+        self.assertEqual([fact["release"] for fact in router], ["12.4(6)XE", "15.1XB", None])
+        self.assertIn("c1841-ipbase-mz", router[0]["images"])
+        self.assertEqual({fact["model"] for fact in router}, {"1841"})
+        self.assertEqual(collected["switch"]["archive_facts"], collected["switch_alias"]["archive_facts"])
+        self.assertEqual(collected["switch"]["archive_facts"][0]["release"], "12.1(12c)EA1")
+        self.assertEqual(results["router"]["reason"], "inventory_device_missing")
+        self.assertEqual(results["switch_alias"]["reason"], "archive_compatibility_unverified")
+        self.assertEqual(results["other_switch"]["reason"], "unsupported_model")
+        self.assertNotIn("archive_facts", collected["similar_router"])
+        self.assertEqual(collected["pc"]["firmware_applicability"], "not_applicable")
+        self.assertEqual(collected["pc"]["archive_facts"], [])
+        self.assertEqual(results["pc"]["reason"], "simulated_endpoint_no_cisco_firmware")
 
     def test_generic_title_without_reviewed_evidence_stays_on_hold(self):
         self.release_text = "A generic security announcement."
@@ -246,7 +283,7 @@ class InstalledSampleTests(unittest.TestCase):
         self.assertEqual(hashlib.sha256(packet).hexdigest(), expected_digest)
 
         def unexpected_cisco(request):
-            raise AssertionError(f"unsupported devices must not fetch Cisco evidence: {request.url}")
+            raise AssertionError(f"archived profiles must not fetch Cisco evidence: {request.url}")
 
         app = create_app(poll_seconds=0, topology_dir=directory, transport=httpx.MockTransport(unexpected_cisco))
         with TestClient(app) as client:
@@ -261,6 +298,7 @@ class InstalledSampleTests(unittest.TestCase):
         self.assertCountEqual(models, ["1841"] * 3 + ["2950T-24"] * 2 + ["PC-PT"] * 2)
         results = stages["assess_devices"]["assessments"]
         self.assertEqual(len(results), 7)
-        for result in results:
+        for model, result in zip(models, results, strict=True):
+            reason = "simulated_endpoint_no_cisco_firmware" if model == "PC-PT" else "inventory_not_configured"
             self.assertEqual((result["grade"], result["reason"], result["evidence"], result["target_version"]),
-                             ("판정 보류", "unsupported_model", None, None))
+                             ("판정 보류", reason, None, None))
