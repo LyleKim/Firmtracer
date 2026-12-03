@@ -9,8 +9,9 @@ from typing import Literal
 import httpx
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query, Request, Response, UploadFile
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 
+from firmware.analysis_ui import BASE_STYLES, render_analysis
 from firmware.assessment import (
     MAX_UPLOAD_BYTES, AssessmentError, AssessmentJobs, DeviceAssessment, ExecutableTopologyExtractor,
     LocalTopologyExtractor,
@@ -97,6 +98,14 @@ def create_app(
     @app.get("/api/families")
     def families():
         return [{"id": key, "name": value[0], "source": value[1]} for key, value in FAMILIES.items()]
+
+    @app.get("/analyses", response_class=HTMLResponse, include_in_schema=False)
+    def analyses_ui():
+        return render_analysis()
+
+    @app.get("/assets/analysis.js", include_in_schema=False)
+    def analyses_script():
+        return FileResponse(Path(__file__).with_name("analysis.js"), media_type="text/javascript")
 
     @app.get("/api/{family}/releases")
     def versions(request: Request, family: Family):
@@ -340,9 +349,7 @@ def render(family, snapshot, before, after, result, error, recommendations):
 <html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Cisco 펌웨어 모니터</title>
 <style>
-body{{font:16px/1.6 system-ui,sans-serif;max-width:55rem;margin:2rem auto;padding:0 1rem;color:#1a2633}}
-a{{color:#07569c}} h1,h2,h3{{line-height:1.25}} section{{border-top:1px solid #ccd4dd;margin-top:1.5rem}}
-label,input,button{{margin:0 .3rem .4rem 0}} input,button{{font:inherit;padding:.25rem .45rem}}
+{BASE_STYLES}
 .brief{{background:#f2f6fa;border-left:3px solid #07569c;padding:.25rem 1rem}}
 .brief li{{margin:.6rem 0}}
 .guidance{{background:#f5f7fa;border:1px solid #cad4dd;padding:.6rem 1rem;margin-bottom:1rem;border-radius:.45rem}}
@@ -371,7 +378,7 @@ details{{margin:.6rem 0}} summary{{cursor:pointer}} li{{overflow-wrap:anywhere}}
 .diff-grid .diff-empty{{display:block;background:#fafbfc;color:#536275}}
 .diff-version{{display:block}}
 </style>
-<h1>Cisco 펌웨어 모니터</h1><nav>{tabs}</nav>
+<h1>Cisco 펌웨어 모니터</h1><nav>{tabs} · <a href="/analyses">.pkt 장비 분석</a></nav>
 <p><small>최근 확인 {status} · 수집 버전 {len(versions)}개</small></p>
 <form method="post" action="/scan/{family}"><button>지금 확인</button> {link(FAMILIES[family][1], "Cisco 릴리스 목록")}</form>
 {problem_list}

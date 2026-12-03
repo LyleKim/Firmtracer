@@ -46,6 +46,8 @@ FIRMWARE_DATABASE_URL=sqlite:///firmware.sqlite3 python -m uvicorn firmware.main
 
 ## Packet Tracer 장비별 판정
 
+펌웨어 모니터의 **.pkt 장비 분석** 링크 또는 `/analyses`에서 파일을 올릴 수 있습니다. 화면은 작업 API를 조회해 대기열, 진행 중인 단계, 완료된 단계와 장비별 판정·사유·근거를 표시합니다. 분석이 실패하면 같은 파일로 다시 시도할 수 있고, 상태 조회가 일시적으로 실패하면 기존 작업의 조회를 재개할 수 있습니다. 작업 기록은 서버 메모리에 저장되며 새로고침 시 화면에서 자동 복원되지 않습니다.
+
 단일 FastAPI 프로세스의 `asyncio.Queue` 워커가 컴파일된 LangGraph를 실행합니다. `multipart/form-data`의 `file` 필드로 16 MiB 이하의 비어 있지 않은 `.pkt` 파일을 올립니다.
 
 ```sh
