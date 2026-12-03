@@ -59,7 +59,7 @@ curl http://127.0.0.1:8000/api/analyses/ANALYSIS_ID
 
 | 단계 | 확인하는 근거 |
 | --- | --- |
-| `load_topology` | 업로드의 SHA-256과 일치하는 로컬 토폴로지를 읽고, 장비 ID와 링크 참조를 검증합니다. |
+| `load_topology` | 설정된 로컬 변환기로 업로드를 해석하거나 로컬 내보내기를 읽습니다. 업로드의 SHA-256, 장비 ID, 링크 참조를 검증합니다. |
 | `identify_devices` | 토폴로지의 실제 모델 코드로 장비군을 확인합니다. 같은 파일의 안정적인 장비 ID 및 모델이 일치할 때만 검증 인벤토리를 연결하며, 시뮬레이션과 인벤토리 출처를 각각 반환합니다. |
 | `collect_firmware_evidence` | Cisco 권장 표에서 조건 셀이 해당 장비의 정확한 모델명인 행을 사용합니다. 관측 버전보다 높은 구체 버전이 하나일 때만 후보를 정합니다. 기준과 후보 릴리스 노트를 비교하고, 사전에 검토한 모델·버전·기능 조건을 만족하는 새 항목을 확인합니다. |
 | `assess_devices` | 적용 근거만 기존 `recommend()`에 전달해 `권장`, `필요`, `필수`, `판정 보류`를 반환합니다. 지원되지 않는 장비와 근거가 부족한 장비는 사유를 포함해 보류합니다. |
@@ -68,15 +68,26 @@ curl http://127.0.0.1:8000/api/analyses/ANALYSIS_ID
 
 서버 운영자가 읽기 전용 입력을 관리합니다. 업로드 요청으로 토폴로지·인벤토리·검토 규칙을 덮어쓸 수 없습니다. SHA-256은 내보낸 정보와 원본 파일을 연결하며, 정보의 정확성과 출처는 운영자가 확인합니다.
 
-- `FIRMTRACER_TOPOLOGY_DIR`에 `<sha256>.json`을 둡니다. JSON에는 `sha256`, `source`, `devices` 배열의 `id`·`name`·`model`, 선택적인 `links` 배열의 `from_device`·`from_port`·`to_device`·`to_port`가 들어갑니다. `shasum -a 256 lab.pkt`로 해시를 구합니다. Packet Tracer에서 관찰한 모델과 링크를 로컬에서 정규화해 파일을 만들 수 있습니다. 디렉터리 미설정, 내보내기 누락, 해시 불일치는 `load_topology` 작업 실패로 확인할 수 있습니다.
+- 토폴로지 JSON에는 `sha256`, `source`, `devices` 배열의 `id`·`name`·`model`, 선택적인 `links` 배열의 `from_device`·`from_port`·`to_device`·`to_port`가 들어갑니다. 변환기 없이 실행할 경우 `FIRMTRACER_TOPOLOGY_DIR`에 `<sha256>.json`을 둡니다. `shasum -a 256 lab.pkt`로 해시를 구하고 Packet Tracer에서 관찰한 모델과 링크를 정규화할 수 있습니다. 디렉터리 미설정, 내보내기 누락, 해시 불일치는 `load_topology` 작업 실패로 확인할 수 있습니다.
 - `FIRMTRACER_INVENTORY_DIR`의 `<sha256>.json`에는 `sha256`과 `devices` 객체가 들어갑니다. 키는 토폴로지의 장비 ID이며, 값은 `source`, `model`, 선택적인 `current_version`과 `features`입니다. 기능 값은 JSON 불리언이고, 누락된 키는 확인되지 않은 사실입니다. 토폴로지마다 장비 ID를 일관되게 유지하세요.
 - `FIRMTRACER_APPLICABILITY_FILE`은 검토자가 관리하는 `{"rules": [...]}` 파일입니다. 규칙마다 `review_source`, `model`, `current_version`, `target_version`, `required_features` 객체, `release_source` URL과 `release_text`가 필요합니다. 기능에 의존하지 않는 것으로 검토한 경우 `required_features`는 빈 객체입니다. 구조화된 조건을 확인한 뒤 URL과 원문으로 해당 릴리스 항목을 찾습니다. 문구가 바뀌면 규칙을 다시 검토할 때까지 보류합니다.
 
 현재 후보 해석 범위는 정확한 모델 행과 후보 한 개로 제한됩니다. Cisco 표에 장비군만 표시되거나 조건이 더 붙은 행, 복수 후보, UCS의 권장 표 부재에서는 목표를 미확정으로 남깁니다. 목표 릴리스의 버전별 항목에서 판정하며, 공유·중간 릴리스 항목과 전체 보안 공지 대조는 후속 검토 범위입니다. 장비 판정 실행 중 외부 통신은 기존 Cisco 문서 조회를 사용합니다.
 
-`LocalTopologyExtractor`는 설정된 로컬 내보내기를 읽는 구현입니다. 프로그램에서 `create_app(topology_extractor=...)`로 승인된 추출기를 연결할 수 있으며, 추출기는 `async extract(packet: bytes) -> Topology`를 제공합니다. 임의의 `.pkt`에서 자동 추출하려면 호환되는 Packet Tracer 데스크톱, 승인된 토폴로지 읽기 권한의 ExApp과 `.pta` 메타 파일, IPC 연결 및 해당 버전에서 동작을 확인한 로컬 연동이 필요합니다. Cisco 공식 문서에서 ExApp/IPC 및 Java Framework 8.1을 확인했으며, 이 머신의 Packet Tracer 9.0.1과 호환되는 토폴로지 추출용 ExApp은 확보·검증하지 못했습니다. [Cisco Packet Tracer IPC 도움말](https://tutorials.ptnetacad.net/help/default/ipc.htm)
+### 업로드 시 로컬 변환기 실행
 
-기본 테스트의 지원 모델은 합성 토폴로지·인벤토리와 모의 Cisco 응답으로 검증합니다. 선택 테스트는 설치된 `Hsrp_Simple_Ping_With_Same_Priority.pkt` 경로를 `FIRMTRACER_TEST_HSRP_PKT`에, 해당 파일의 로컬 정규화 내보내기 디렉터리를 `FIRMTRACER_TEST_HSRP_EXPORT_DIR`에 설정하고 같은 테스트 명령을 실행합니다. 원본 바이트를 올리고 7개 링크와 7대의 `unsupported_model` 보류를 확인합니다. 이 검증은 해당 샘플과 그에 대응하는 토폴로지 내보내기 범위입니다.
+macOS 또는 Linux에서 서버 시작 전에 `FIRMTRACER_TOPOLOGY_COMMAND`를 실행 파일의 절대 경로와 고정 인자를 담은 JSON 배열로 설정합니다.
+
+```sh
+FIRMTRACER_TOPOLOGY_COMMAND='["/absolute/path/to/trusted-converter","--local"]' \
+  python -m uvicorn firmware.main:app
+```
+
+운영자가 승인한 로컬 변환기는 표준 입력에서 원본 파일 바이트를 EOF까지 읽고 표준 출력에 위 스키마의 UTF-8 JSON 한 개를 씁니다. 변환기 자체에서 지원 포맷과 입력을 확인해야 합니다. 서버는 셸을 거치지 않고 각 업로드를 처리할 때 고정 명령을 실행합니다. 표준 출력은 2 MiB, 실행 시간은 15초로 제한합니다. 종료 코드 오류, 제한 초과, 잘못된 JSON 또는 해시 불일치는 작업 실패로 표시합니다. 명령을 설정하면 이 경로를 사용하며, 명령 없이 시작할 때는 로컬 내보내기 경로를 사용할 수 있습니다. 프로그램에서 연결하는 추출기는 `create_app(topology_extractor=...)`와 `async extract(packet: bytes) -> Topology` 계약을 사용합니다.
+
+설치된 HSRP 샘플은 승인된 기존 로컬 도구를 연결한 임시 브리지를 통해 사전 내보내기 없이 루프백 HTTP에서 검증했습니다. 샘플의 원본 바이트가 변환기에 들어가 장비 7대와 링크 7개를 반환했습니다. 이 브리지는 해당 샘플의 해시만 허용하며 저장소에 포함되지 않습니다. 임의의 `.pkt`까지 처리하려면 해당 형식을 지원하는 승인된 변환기가 필요합니다. Cisco 공식 ExApp 방식에는 호환되는 Packet Tracer 데스크톱, 승인된 토폴로지 읽기 권한의 ExApp과 `.pta` 메타 파일 및 확인된 로컬 IPC 연결이 필요합니다. Packet Tracer 9.0.1용 토폴로지 ExApp은 이 검증에 사용되지 않았습니다. [Cisco Packet Tracer IPC 도움말](https://tutorials.ptnetacad.net/help/default/ipc.htm)
+
+기본 테스트는 로컬 실행 어댑터의 성공·실패·복구를 확인하고, 지원 모델은 합성 토폴로지·인벤토리와 모의 Cisco 응답으로 검증합니다. 내보내기 경로의 선택 테스트는 설치된 `Hsrp_Simple_Ping_With_Same_Priority.pkt` 경로를 `FIRMTRACER_TEST_HSRP_PKT`에, 해당 파일의 정규화 내보내기 디렉터리를 `FIRMTRACER_TEST_HSRP_EXPORT_DIR`에 설정하고 같은 테스트 명령을 실행합니다. 원본 바이트를 올리고 7개 링크와 7대의 `unsupported_model` 보류를 확인합니다.
 
 ## 확장 방향
 

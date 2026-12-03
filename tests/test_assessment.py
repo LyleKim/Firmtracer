@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import sys
 import tempfile
 import time
 import unittest
@@ -9,7 +10,7 @@ from pathlib import Path
 import httpx
 from fastapi.testclient import TestClient
 
-from firmware.assessment import STAGES
+from firmware.assessment import MAX_LOCAL_JSON_BYTES, STAGES, ExecutableTopologyExtractor
 from firmware.cisco import FAMILIES, ORIGIN
 from firmware.guidance import RECOMMENDED
 from firmware.main import create_app
@@ -167,6 +168,46 @@ class AssessmentTests(unittest.TestCase):
         with TestClient(create_app(poll_seconds=0)) as client:
             job = self.upload(client)
         self.assertEqual((job["status"], job["error"]), ("failed", "topology_extractor_not_configured"))
+
+    def test_dynamic_converter_limits_and_worker_recovery(self):
+        script = self.topology.parent / "converter.py"
+        script.write_text(
+            """import hashlib, json, sys, time
+packet = sys.stdin.buffer.read()
+if packet == b'large':
+    sys.stdout.buffer.write(b'x' * int(sys.argv[1]))
+elif packet == b'slow':
+    time.sleep(30)
+elif packet == b'invalid':
+    print('invalid JSON')
+elif packet == b'failed':
+    sys.exit(1)
+else:
+    print(json.dumps({
+        'sha256': hashlib.sha256(packet).hexdigest(),
+        'source': 'test converter',
+        'devices': [{'id': 'sw', 'name': 'Switch', 'model': '2950T-24'}],
+    }))
+""",
+            encoding="utf-8",
+        )
+        extractor = ExecutableTopologyExtractor(
+            (sys.executable, str(script), str(MAX_LOCAL_JSON_BYTES + 1)), timeout=1,
+        )
+        with TestClient(create_app(poll_seconds=0, topology_extractor=extractor)) as client:
+            for packet, error in [
+                (b"large", "topology_converter_output_too_large"),
+                (b"slow", "topology_converter_timed_out"),
+                (b"invalid", "topology_converter_output_invalid"),
+                (b"failed", "topology_converter_failed"),
+            ]:
+                with self.subTest(packet=packet):
+                    job = self.upload(client, packet)
+                    self.assertEqual((job["status"], job["stage"], job["error"]),
+                                     ("failed", "load_topology", error))
+            job = self.upload(client)
+        self.assertEqual(job["stages"]["load_topology"]["topology"]["source"], "test converter")
+        self.assertEqual(self.results(job)["sw"]["reason"], "unsupported_model")
 
     def test_generic_title_without_reviewed_evidence_stays_on_hold(self):
         self.release_text = "A generic security announcement."

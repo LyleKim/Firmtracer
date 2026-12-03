@@ -3,7 +3,10 @@
 import asyncio
 import hashlib
 import logging
+import os
 import re
+import signal
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any, Protocol, TypedDict
@@ -122,6 +125,66 @@ class LocalTopologyExtractor:
             read_local_record, self.directory / f"{digest}.json", Topology,
             "topology_export_missing", "topology_export_invalid",
         )
+
+
+@dataclass(frozen=True)
+class ExecutableTopologyExtractor:
+    command: tuple[str, ...]
+    timeout: float = 15
+
+    async def extract(self, packet):
+        try:
+            process = await asyncio.create_subprocess_exec(
+                *self.command, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL, start_new_session=True,
+            )
+        except (OSError, ValueError) as exc:
+            raise AssessmentError("topology_converter_unavailable") from exc
+
+        async def send():
+            try:
+                process.stdin.write(packet)
+                await process.stdin.drain()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            finally:
+                process.stdin.close()
+
+        async def receive():
+            data = bytearray()
+            while chunk := await process.stdout.read(65536):
+                if len(data) + len(chunk) > MAX_LOCAL_JSON_BYTES:
+                    raise AssessmentError("topology_converter_output_too_large")
+                data.extend(chunk)
+            return data
+
+        writer = asyncio.create_task(send())
+        reader = asyncio.create_task(receive())
+        finished = False
+        try:
+            _, data, returncode = await asyncio.wait_for(
+                asyncio.gather(writer, reader, process.wait()), self.timeout,
+            )
+            finished = True
+        except asyncio.TimeoutError as exc:
+            raise AssessmentError("topology_converter_timed_out") from exc
+        finally:
+            if not finished:
+                with suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+                writer.cancel()
+                reader.cancel()
+                await asyncio.gather(writer, reader, return_exceptions=True)
+                # Drain buffered stdout after termination so the pipe transport can close.
+                while await process.stdout.read(65536):
+                    pass
+                await process.wait()
+        if returncode:
+            raise AssessmentError("topology_converter_failed")
+        try:
+            return Topology.model_validate_json(data)
+        except ValidationError as exc:
+            raise AssessmentError("topology_converter_output_invalid") from exc
 
 
 class AssessmentState(TypedDict, total=False):

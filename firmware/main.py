@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 from contextlib import asynccontextmanager, suppress
 from html import escape
@@ -11,7 +12,8 @@ from fastapi import FastAPI, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import HTMLResponse, RedirectResponse
 
 from firmware.assessment import (
-    MAX_UPLOAD_BYTES, AssessmentError, AssessmentJobs, DeviceAssessment, LocalTopologyExtractor,
+    MAX_UPLOAD_BYTES, AssessmentError, AssessmentJobs, DeviceAssessment, ExecutableTopologyExtractor,
+    LocalTopologyExtractor,
 )
 from firmware.cisco import FAMILIES, VERSION
 from firmware.guidance import CiscoGuidance
@@ -391,6 +393,22 @@ def configured_path(name):
     return Path(value).expanduser().resolve() if value else None
 
 
+def configured_converter():
+    value = os.getenv("FIRMTRACER_TOPOLOGY_COMMAND")
+    if not value:
+        return None
+    error = "FIRMTRACER_TOPOLOGY_COMMAND must be a JSON array starting with an absolute executable path"
+    try:
+        command = json.loads(value)
+    except json.JSONDecodeError as exc:
+        raise ValueError(error) from exc
+    if (not isinstance(command, list) or not command or
+            not all(isinstance(arg, str) and "\0" not in arg for arg in command) or
+            not Path(command[0]).is_absolute()):
+        raise ValueError(error)
+    return ExecutableTopologyExtractor(tuple(command))
+
+
 app = create_app(
     os.getenv("FIRMWARE_DATABASE_URL"), float(os.getenv("FIRMWARE_POLL_SECONDS", "3600")),
     groq_key=os.getenv("GROQ_API_KEY") or os.getenv("groq_api_key"),
@@ -398,4 +416,5 @@ app = create_app(
     topology_dir=configured_path("FIRMTRACER_TOPOLOGY_DIR"),
     inventory_dir=configured_path("FIRMTRACER_INVENTORY_DIR"),
     applicability_file=configured_path("FIRMTRACER_APPLICABILITY_FILE"),
+    topology_extractor=configured_converter(),
 )
