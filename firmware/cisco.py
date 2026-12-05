@@ -31,6 +31,23 @@ TITLE = {
     "catalyst": re.compile(r"^Release Notes for Cisco Catalyst 9300 Series Switches,", re.I),
     "ucs": re.compile(r"^Release Notes for Cisco UCS (?:Rack Server|C-Series) Software,", re.I),
 }
+DEVICE_RELEASE_CATALOGS = {
+    "edge8200": (
+        "Catalyst 8200",
+        SUPPORT + "routers/catalyst-8200-series-edge-platforms/products-release-notes-list.html",
+    ),
+    "ir1101": (
+        "IR1101",
+        SUPPORT + "routers/catalyst-ir1800-rugged-series-routers/products-release-notes-list.html",
+    ),
+}
+for family in DEVICE_RELEASE_CATALOGS:
+    VERSION[family] = VERSION["catalyst"]
+
+TITLE.update({
+    "edge8200": re.compile(r"^Release Notes for (?:Cisco )?Catalyst 8200\b", re.I),
+    "ir1101": re.compile(r"^Release Notes for (?:Cisco )?Catalyst IR1101\b", re.I),
+})
 CATEGORIES = (
     ("history", r"(?:revision|change|document) history"),
     ("security", r"security (?:fix|advis|update)|vulnerabilit"),
@@ -66,7 +83,7 @@ def index_documents(family, html):
         if not TITLE[family].match(title):
             continue
         match = VERSION[family].search(title)
-        url = urljoin(FAMILIES[family][1], anchor["href"])
+        url = urljoin((FAMILIES | DEVICE_RELEASE_CATALOGS)[family][1], anchor["href"])
         parts = urlsplit(url)
         if match and parts.scheme == "https" and parts.netloc == "www.cisco.com" and parts.path.endswith(".html"):
             documents[url] = Document(match[0], url)
@@ -90,7 +107,7 @@ def monitored_documents(family, documents, limit):
 def concrete_version(family, label, version):
     if family == "nexus":
         return version == label
-    if family == "catalyst":
+    if family == "catalyst" or family in DEVICE_RELEASE_CATALOGS:
         return not version.endswith(".x") and (version == label or (label.endswith(".x") and version.startswith(label[:-1])))
     return re.fullmatch(re.escape(label[:-1]) + r"(?:\.\d+[a-z]?|[a-z])\)", version) is not None
 

@@ -20,7 +20,7 @@ from firmware.assessment import (
     MAX_LOCAL_JSON_BYTES, MAX_UPLOAD_BYTES, AssessmentError, AssessmentJobs, DeviceAssessment,
     ExecutableTopologyExtractor, LabInventory, LocalTopologyExtractor,
 )
-from firmware.cisco import FAMILIES, VERSION
+from firmware.cisco import DEVICE_RELEASE_CATALOGS, FAMILIES, VERSION
 from firmware.guidance import CiscoGuidance
 from firmware.monitor import Monitor, Store, compare, release_versions, releases
 from firmware.summary import DEFAULT_MODEL, Summarizer
@@ -52,7 +52,7 @@ def create_app(
     async def lifespan(app):
         store = Store(database_url)
         async with httpx.AsyncClient(
-            timeout=15, follow_redirects=True, transport=transport, headers={"User-Agent": "FirmwareMonitor/0.1"}
+            timeout=15, follow_redirects=True, transport=transport
         ) as client:
             monitor = Monitor(store, client)
             app.state.monitor = monitor
@@ -122,6 +122,60 @@ def create_app(
         if job is None:
             raise HTTPException(404, "analysis_not_found")
         return job
+
+    @app.get("/api/analyses/{analysis_id}/devices/{device_id}/compare", response_class=HTMLResponse)
+    async def compare_analysis_device(
+        request: Request, analysis_id: str, device_id: str, target: str = Query(max_length=40),
+    ):
+        job = await analysis_status(request, analysis_id)
+        if job["status"] != "completed":
+            raise HTTPException(409, "분석 완료 후 릴리스를 비교할 수 있습니다.")
+        stages = job["stages"]
+        device = next((row for row in stages["identify_devices"]["identified"]
+                       if row["device_id"] == device_id), None)
+        if device is None:
+            raise HTTPException(404, "분석에서 장비를 찾지 못했습니다.")
+        assessment = next(row for row in stages["assess_devices"]["assessments"]
+                          if row["device_id"] == device_id)
+        family = {"PT8200": "edge8200", "IR1101": "ir1101"}.get(device["model"], device.get("family"))
+        before = (device.get("verified_inventory") or {}).get("current_version")
+        before = before or (assessment.get("simulation_assessment") or {}).get("version")
+        if family not in DEVICE_RELEASE_CATALOGS and family not in FAMILIES:
+            raise HTTPException(422, "이 모델에 연결된 릴리스 목록이 없습니다.")
+        if not before or not all(VERSION[family].fullmatch(value) and not value.endswith(".x")
+                                 for value in (before, target)) or target == before:
+            raise HTTPException(422, "현재 버전과 다른 개별 릴리스 번호를 입력하세요.")
+        try:
+            if family in DEVICE_RELEASE_CATALOGS:
+                snapshot, failures = await request.app.state.monitor.load_device_comparison(family, before, target)
+                result = compare(snapshot, before, target)
+                name, _ = DEVICE_RELEASE_CATALOGS[family]
+            else:
+                result = await comparison(request, family, before, target)
+                name = FAMILIES[family][0]
+                failures = []
+        except KeyError as exc:
+            raise HTTPException(404, f"Cisco 문서에서 개별 릴리스를 확인하지 못했습니다. {exc.args[0]}") from exc
+        except (httpx.HTTPError, ValueError) as exc:
+            raise HTTPException(502, "Cisco 릴리스 문서를 불러오지 못했습니다.") from exc
+
+        summary = await request.app.state.summarizer.summarize(name, result)
+        overview = render_summary(summary)
+        if summary["status"] != "ok":
+            order = ("security", "upgrade", "known", "fixed", "compatibility", "features")
+            highlights = []
+            for category in order:
+                item = next((row for row in result["added"] if row["category"] == category), None)
+                if item is not None:
+                    highlights.append(item)
+            overview += item_list(highlights) if highlights else ""
+        missing = f"<p>읽지 못한 문서 계열 {escape(', '.join(failures))}</p>" if failures else ""
+        return (
+            f"<h4>{escape(before)} → {escape(target)} · 핵심 변경</h4>{overview}"
+            f"<p>{escape(result['coverage'])}</p>{missing}"
+            "<p>공동 릴리스 노트에는 다른 모델의 항목도 포함될 수 있습니다. 현재 장비 적용 여부는 Cisco 원문과 구성을 확인하세요.</p>"
+            + render_diff(result, expanded=True)
+        )
 
     @app.post("/api/analyses/{analysis_id}/decision")
     async def decide_plan(request: Request, analysis_id: str, decision: PlanDecision,
@@ -320,7 +374,7 @@ def render_guidance(result):
     <h4>재부팅·설치 방식</h4><ul>{methods}</ul>{evidence}</div>"""
 
 
-def render_diff(result):
+def render_diff(result, *, expanded=False):
     columns = (
         ("removed", "−", "기준", result["from"]),
         ("added", "+", "목표", result["to"]),
@@ -358,8 +412,9 @@ def render_diff(result):
     )
     sources = " · ".join(link(url, f"문서 {index}") for index, url in enumerate(result["sources"], 1))
     middle = ", ".join(result["intermediate"]) or "없음"
+    open_attribute = " open" if expanded else ""
     return f"""
-    <details class="diff"><summary>문서 차이 <span>−{len(result['removed'])} · +{len(result['added'])}</span></summary>
+    <details class="diff"{open_attribute}><summary>문서 차이 <span>−{len(result['removed'])} · +{len(result['added'])}</span></summary>
     <p><small>− 기준 쪽에서만 확인 · + 목표 쪽에서 확인. 문서의 표기 차이입니다.</small></p>
     {content}
     <p><small>수집된 중간 버전 {escape(middle)} · {sources}</small></p></details>"""
