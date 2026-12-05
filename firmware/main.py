@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 from contextlib import asynccontextmanager, suppress
 from html import escape
@@ -7,9 +8,14 @@ from typing import Literal
 
 import httpx
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi import FastAPI, HTTPException, Query, Request, Response, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 
+from firmware.analysis_ui import BASE_STYLES, render_analysis
+from firmware.assessment import (
+    MAX_UPLOAD_BYTES, AssessmentError, AssessmentJobs, DeviceAssessment, ExecutableTopologyExtractor,
+    LocalTopologyExtractor,
+)
 from firmware.cisco import FAMILIES, VERSION
 from firmware.guidance import CiscoGuidance
 from firmware.monitor import Monitor, Store, compare, release_versions, releases
@@ -24,7 +30,10 @@ CATEGORY_LABELS = {
 EVENT_LABELS = {"new_release": "새 릴리스", "document_revision": "문서 개정"}
 
 
-def create_app(database_url=None, poll_seconds=3600, transport=None, groq_key=None, groq_model=DEFAULT_MODEL):
+def create_app(
+    database_url=None, poll_seconds=3600, transport=None, groq_key=None, groq_model=DEFAULT_MODEL,
+    *, topology_dir=None, inventory_dir=None, applicability_file=None, topology_extractor=None,
+):
     @asynccontextmanager
     async def lifespan(app):
         store = Store(database_url)
@@ -35,10 +44,20 @@ def create_app(database_url=None, poll_seconds=3600, transport=None, groq_key=No
             app.state.monitor = monitor
             app.state.guidance = CiscoGuidance(client)
             app.state.summarizer = Summarizer(client, groq_key, groq_model)
+            assessment = DeviceAssessment(
+                monitor, app.state.guidance,
+                topology_extractor if topology_extractor is not None else LocalTopologyExtractor(topology_dir),
+                inventory_dir, applicability_file,
+            )
+            app.state.assessments = AssessmentJobs(assessment.graph)
+            worker = asyncio.create_task(app.state.assessments.run())
             task = asyncio.create_task(monitor.poll(poll_seconds)) if poll_seconds > 0 else None
             try:
                 yield
             finally:
+                worker.cancel()
+                with suppress(asyncio.CancelledError):
+                    await worker
                 if task:
                     task.cancel()
                     with suppress(asyncio.CancelledError):
@@ -48,9 +67,45 @@ def create_app(database_url=None, poll_seconds=3600, transport=None, groq_key=No
 
     app = FastAPI(title="Cisco 펌웨어 모니터", lifespan=lifespan)
 
+    @app.post("/api/analyses", status_code=202)
+    async def upload_topology(request: Request, response: Response, file: UploadFile):
+        try:
+            if not (file.filename or "").lower().endswith(".pkt"):
+                raise HTTPException(422, "pkt_file_required")
+            if file.size is not None and file.size > MAX_UPLOAD_BYTES:
+                raise HTTPException(413, "pkt_file_too_large")
+            packet = await file.read(MAX_UPLOAD_BYTES + 1)
+            if len(packet) > MAX_UPLOAD_BYTES:
+                raise HTTPException(413, "pkt_file_too_large")
+            if not packet:
+                raise HTTPException(422, "pkt_file_empty")
+            try:
+                job = request.app.state.assessments.submit(packet)
+            except AssessmentError as exc:
+                raise HTTPException(503, str(exc)) from exc
+            response.headers["Location"] = f"/api/analyses/{job['id']}"
+            return job
+        finally:
+            await file.close()
+
+    @app.get("/api/analyses/{analysis_id}")
+    async def analysis_status(request: Request, analysis_id: str):
+        job = request.app.state.assessments.jobs.get(analysis_id)
+        if job is None:
+            raise HTTPException(404, "analysis_not_found")
+        return job
+
     @app.get("/api/families")
     def families():
         return [{"id": key, "name": value[0], "source": value[1]} for key, value in FAMILIES.items()]
+
+    @app.get("/analyses", response_class=HTMLResponse, include_in_schema=False)
+    def analyses_ui():
+        return render_analysis()
+
+    @app.get("/assets/analysis.js", include_in_schema=False)
+    def analyses_script():
+        return FileResponse(Path(__file__).with_name("analysis.js"), media_type="text/javascript")
 
     @app.get("/api/{family}/releases")
     def versions(request: Request, family: Family):
@@ -294,9 +349,7 @@ def render(family, snapshot, before, after, result, error, recommendations):
 <html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Cisco 펌웨어 모니터</title>
 <style>
-body{{font:16px/1.6 system-ui,sans-serif;max-width:55rem;margin:2rem auto;padding:0 1rem;color:#1a2633}}
-a{{color:#07569c}} h1,h2,h3{{line-height:1.25}} section{{border-top:1px solid #ccd4dd;margin-top:1.5rem}}
-label,input,button{{margin:0 .3rem .4rem 0}} input,button{{font:inherit;padding:.25rem .45rem}}
+{BASE_STYLES}
 .brief{{background:#f2f6fa;border-left:3px solid #07569c;padding:.25rem 1rem}}
 .brief li{{margin:.6rem 0}}
 .guidance{{background:#f5f7fa;border:1px solid #cad4dd;padding:.6rem 1rem;margin-bottom:1rem;border-radius:.45rem}}
@@ -325,7 +378,7 @@ details{{margin:.6rem 0}} summary{{cursor:pointer}} li{{overflow-wrap:anywhere}}
 .diff-grid .diff-empty{{display:block;background:#fafbfc;color:#536275}}
 .diff-version{{display:block}}
 </style>
-<h1>Cisco 펌웨어 모니터</h1><nav>{tabs}</nav>
+<h1>Cisco 펌웨어 모니터</h1><nav>{tabs} · <a href="/analyses">.pkt 장비 분석</a></nav>
 <p><small>최근 확인 {status} · 수집 버전 {len(versions)}개</small></p>
 <form method="post" action="/scan/{family}"><button>지금 확인</button> {link(FAMILIES[family][1], "Cisco 릴리스 목록")}</form>
 {problem_list}
@@ -340,8 +393,35 @@ details{{margin:.6rem 0}} summary{{cursor:pointer}} li{{overflow-wrap:anywhere}}
 
 
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+
+
+def configured_path(name):
+    value = os.getenv(name)
+    return Path(value).expanduser().resolve() if value else None
+
+
+def configured_converter():
+    value = os.getenv("FIRMTRACER_TOPOLOGY_COMMAND")
+    if not value:
+        return None
+    error = "FIRMTRACER_TOPOLOGY_COMMAND must be a JSON array starting with an absolute executable path"
+    try:
+        command = json.loads(value)
+    except json.JSONDecodeError as exc:
+        raise ValueError(error) from exc
+    if (not isinstance(command, list) or not command or
+            not all(isinstance(arg, str) and "\0" not in arg for arg in command) or
+            not Path(command[0]).is_absolute()):
+        raise ValueError(error)
+    return ExecutableTopologyExtractor(tuple(command))
+
+
 app = create_app(
     os.getenv("FIRMWARE_DATABASE_URL"), float(os.getenv("FIRMWARE_POLL_SECONDS", "3600")),
     groq_key=os.getenv("GROQ_API_KEY") or os.getenv("groq_api_key"),
     groq_model=os.getenv("GROQ_MODEL") or DEFAULT_MODEL,
+    topology_dir=configured_path("FIRMTRACER_TOPOLOGY_DIR"),
+    inventory_dir=configured_path("FIRMTRACER_INVENTORY_DIR"),
+    applicability_file=configured_path("FIRMTRACER_APPLICABILITY_FILE"),
+    topology_extractor=configured_converter(),
 )
