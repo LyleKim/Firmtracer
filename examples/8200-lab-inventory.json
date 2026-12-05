@@ -1,0 +1,11 @@
+{
+  "sha256": "ca61f575a2386fa5bcf3fa086c5f5e1852b72e9bef702ada5a39fc7da2168895",
+  "devices": [
+    {
+      "pkt_device_name": "Router2",
+      "pkt_model": "PT8200",
+      "product_id": "C8200-1N-4T",
+      "identity_source": "lab_assumption"
+    }
+  ]
+}

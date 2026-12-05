@@ -9,7 +9,7 @@ import signal
 from contextlib import suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Annotated, Any, Protocol, TypedDict
+from typing import Annotated, Any, Literal, Protocol, TypedDict
 from uuid import uuid4
 
 import httpx
@@ -17,12 +17,16 @@ from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints, ValidationError, model_validator
 
 from firmware.cisco import VERSION, version_key
+from firmware.change_document import build_change_document
 from firmware.model_sources import MODEL_PROFILES
 from firmware.monitor import difference, recommend, releases
+from firmware.simulation_boot import assess_simulated_boot
+from firmware.simulation_plan import build_simulation_plan
+from firmware.update_plan import build_update_plan
 
 MAX_UPLOAD_BYTES = 16 * 1024 * 1024
 MAX_LOCAL_JSON_BYTES = 2 * 1024 * 1024
-STAGES = ("load_topology", "identify_devices", "collect_firmware_evidence", "assess_devices")
+STAGES = ("load_topology", "identify_devices", "collect_firmware_evidence", "assess_devices", "write_change_plan")
 MODEL_FAMILIES = {
     "nexus": re.compile(r"N9K-C9[A-Z0-9]+(?:-[A-Z0-9]+)*"),
     "catalyst": re.compile(r"C9300(?:LM|L|X)?-[A-Z0-9]+(?:-[A-Z0-9]+)*"),
@@ -42,6 +46,7 @@ class Device(LocalRecord):
     id: Label
     name: Label
     model: Label
+    boot_file: Label | None = None
 
 
 class Link(LocalRecord):
@@ -77,6 +82,24 @@ class InventoryDevice(LocalRecord):
 class Inventory(LocalRecord):
     sha256: Digest
     devices: dict[Label, InventoryDevice]
+
+
+class LabInventoryDevice(LocalRecord):
+    pkt_device_name: Label
+    pkt_model: Label
+    product_id: Annotated[str, StringConstraints(strip_whitespace=True, pattern=r"^[A-Za-z0-9][A-Za-z0-9-]{0,39}$")]
+    identity_source: Literal["lab_assumption"] = "lab_assumption"
+
+
+class LabInventory(LocalRecord):
+    sha256: Digest | None = None
+    devices: list[LabInventoryDevice] = Field(min_length=1, max_length=500)
+
+    @model_validator(mode="after")
+    def validate_names(self):
+        if len({row.pkt_device_name for row in self.devices}) != len(self.devices):
+            raise ValueError("device names in the inventory must be unique")
+        return self
 
 
 class Applicability(LocalRecord):
@@ -138,6 +161,8 @@ class ExecutableTopologyExtractor:
             process = await asyncio.create_subprocess_exec(
                 *self.command, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL, start_new_session=True,
+                env={key: value for key, value in os.environ.items()
+                     if key.upper() not in {"GROQ_API_KEY", "FIRMTRACER_APPROVAL_TOKEN"}},
             )
         except (OSError, ValueError) as exc:
             raise AssessmentError("topology_converter_unavailable") from exc
@@ -195,6 +220,11 @@ class AssessmentState(TypedDict, total=False):
     identified: list[dict[str, Any]]
     firmware_evidence: list[dict[str, Any]]
     assessments: list[dict[str, Any]]
+    update_plan: dict[str, Any]
+    simulation_plan: dict[str, Any]
+    lab_inventory: LabInventory | None
+    lab_inventory_issues: list[dict[str, str]]
+    change_document: dict[str, str]
 
 
 def model_key(model):
@@ -207,13 +237,43 @@ def device_family(model):
     return next((family for family, pattern in MODEL_FAMILIES.items() if pattern.fullmatch(model)), None)
 
 
+def match_lab_inventory(topology, inventory):
+    matched = {}
+    issues = []
+    if inventory is None:
+        return matched, issues
+    by_name = {}
+    for device in topology["devices"]:
+        by_name.setdefault(device["name"], []).append(device)
+    for row in inventory.devices:
+        devices = by_name.get(row.pkt_device_name, [])
+        pid = row.product_id.upper()
+        reason = "device_not_found"
+        if len(devices) > 1:
+            reason = "ambiguous_device_name"
+        elif devices:
+            device = devices[0]
+            model = model_key(device["model"])
+            profile = MODEL_PROFILES.get(model)
+            if model_key(row.pkt_model) != model:
+                reason = "model_mismatch"
+            elif not profile or pid not in profile.lab_product_ids:
+                reason = "product_id_not_supported"
+            else:
+                matched[device["id"]] = {"product_id": pid, "source": row.identity_source}
+                continue
+        issues.append({"device_name": row.pkt_device_name, "reason": reason})
+    return matched, issues
+
+
 class DeviceAssessment:
-    def __init__(self, monitor, guidance, extractor, inventory_dir, rules_path):
+    def __init__(self, monitor, guidance, extractor, inventory_dir, rules_path, archive_assist=None):
         self.monitor = monitor
         self.guidance = guidance
         self.extractor = extractor
         self.inventory_dir = inventory_dir
         self.rules_path = rules_path
+        self.archive_assist = archive_assist
         graph = StateGraph(AssessmentState)
         for stage in STAGES:
             graph.add_node(stage, getattr(self, stage))
@@ -244,6 +304,7 @@ class DeviceAssessment:
             except AssessmentError as exc:
                 inventory_status = str(exc)
 
+        lab_devices, lab_issues = match_lab_inventory(state["topology"], state.get("lab_inventory"))
         identified = []
         for device in state["topology"]["devices"]:
             model = model_key(device["model"])
@@ -271,9 +332,10 @@ class DeviceAssessment:
             identified.append({
                 "device_id": device["id"], "model": model, "family": family,
                 "simulation": {"source": state["topology"]["source"], **device},
+                "lab_identity": lab_devices.get(device["id"]),
                 "verified_inventory": verified, "reason": reason,
             })
-        return {"identified": identified}
+        return {"identified": identified, "lab_inventory_issues": lab_issues}
 
     async def collect_firmware_evidence(self, state):
         rules = []
@@ -290,20 +352,28 @@ class DeviceAssessment:
                 rules_status = str(exc)
         evidence = []
         release_cache = {}
+        archive_cache = {}
         for device in state["identified"]:
             result = await self.collect_device(device, rules, rules_status, release_cache)
-            evidence.append({"device_id": device["device_id"], **result})
+            profile = MODEL_PROFILES.get(device["model"])
+            if self.archive_assist and profile and profile.facts:
+                if profile.model not in archive_cache:
+                    archive_cache[profile.model] = await self.archive_assist.select(profile)
+                result["archive_assist"] = archive_cache[profile.model]
+            evidence.append({"device_id": device["device_id"], "lab_identity": device["lab_identity"], **result})
         return {"firmware_evidence": evidence}
 
     async def collect_device(self, device, rules, rules_status, release_cache):
         profile = MODEL_PROFILES.get(device["model"])
         if profile:
+            pid = (device["lab_identity"] or {}).get("product_id")
             return {
                 "reason": device["reason"],
                 "firmware_applicability": "not_applicable" if profile.simulated_endpoint else "unverified",
                 "archive_facts": [
-                    {**asdict(fact), "model": profile.model, "provenance": "reviewed_cisco_archive"}
-                    for fact in profile.facts
+                    {**{key: value for key, value in asdict(fact).items() if key != "document_text"},
+                     "model": fact.product_id or profile.model, "provenance": "reviewed_cisco_archive"}
+                    for fact in profile.facts if fact.product_id is None or fact.product_id == pid
                 ],
             }
         if device["reason"]:
@@ -376,12 +446,26 @@ class DeviceAssessment:
         return {**context, "reason": reason, "missing_features": sorted(missing), "applicable": applicable}
 
     async def assess_devices(self, state):
-        return {"assessments": [
+        devices = {device["device_id"]: device for device in state["identified"]}
+        assessments = [
             {"device_id": row["device_id"], "reason": row["reason"],
              "target_version": row.get("target_version"),
+             "simulation_assessment": assess_simulated_boot(
+                 devices[row["device_id"]]["simulation"].get("boot_file"),
+                 MODEL_PROFILES.get(devices[row["device_id"]]["model"]),
+                 row,
+             ),
              **recommend([entry["item"] for entry in row.get("applicable", [])])}
             for row in state["firmware_evidence"]
-        ]}
+        ]
+        return {
+            "assessments": assessments,
+            "update_plan": build_update_plan(state["sha256"], state["topology"], state["identified"], assessments),
+            "simulation_plan": build_simulation_plan(state["topology"], assessments, state["firmware_evidence"]),
+        }
+
+    async def write_change_plan(self, state):
+        return {"change_document": build_change_document(state["simulation_plan"])}
 
 
 class AssessmentJobs:
@@ -390,7 +474,7 @@ class AssessmentJobs:
         self.queue = asyncio.Queue(maxsize=8)
         self.jobs = {}
 
-    def submit(self, packet):
+    def submit(self, packet, lab_inventory=None):
         if self.queue.full():
             raise AssessmentError("assessment_queue_full")
         if len(self.jobs) >= 64:
@@ -399,13 +483,17 @@ class AssessmentJobs:
                 del self.jobs[finished]
         job_id = uuid4().hex
         digest = hashlib.sha256(packet).hexdigest()
+        if lab_inventory and lab_inventory.sha256 and lab_inventory.sha256 != digest:
+            raise AssessmentError("lab_inventory_hash_mismatch")
         job = {"id": job_id, "sha256": digest, "status": "queued", "stage": None, "stages": {}}
         self.jobs[job_id] = job
-        self.queue.put_nowait((job, packet))
+        self.queue.put_nowait((job, packet, lab_inventory))
         return {**job, "stages": {}}
 
-    async def execute(self, job, packet):
-        async for update in self.graph.astream({"packet": packet, "sha256": job["sha256"]}, stream_mode="updates"):
+    async def execute(self, job, packet, lab_inventory):
+        async for update in self.graph.astream(
+            {"packet": packet, "sha256": job["sha256"], "lab_inventory": lab_inventory}, stream_mode="updates",
+        ):
             for stage, output in update.items():
                 job["stages"][stage] = output
                 index = STAGES.index(stage) + 1
@@ -413,10 +501,10 @@ class AssessmentJobs:
 
     async def run(self):
         while True:
-            job, packet = await self.queue.get()
+            job, packet, lab_inventory = await self.queue.get()
             job.update(status="running", stage=STAGES[0])
             try:
-                await asyncio.wait_for(self.execute(job, packet), timeout=120)
+                await asyncio.wait_for(self.execute(job, packet, lab_inventory), timeout=120)
             except AssessmentError as exc:
                 job.update(status="failed", error=str(exc))
             except asyncio.TimeoutError:
@@ -428,4 +516,4 @@ class AssessmentJobs:
                 job["status"] = "completed"
             finally:
                 self.queue.task_done()
-                del packet
+                del packet, lab_inventory
