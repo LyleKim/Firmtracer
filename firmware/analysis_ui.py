@@ -1,4 +1,5 @@
 from firmware.assessment import MAX_UPLOAD_BYTES, STAGES
+from firmware.diff_ui import DIFF_STYLES
 
 
 BASE_STYLES = """
@@ -64,6 +65,10 @@ summary{{cursor:pointer;font-weight:650}}
 .download{{display:inline-block;text-decoration:none}}
 pre{{max-height:28rem;overflow:auto;background:#edf2f8;padding:.85rem;border-radius:.5rem;font-size:.88rem}}
 @media(max-width:42rem){{#upload,#devices{{grid-template-columns:minmax(0,1fr)}} #submit{{justify-self:start}}}}
+{DIFF_STYLES}
+.device {{min-width:0}}
+.release-compare {{margin:.8rem 0;display:flex;gap:.5rem;align-items:end;flex-wrap:wrap}}
+.release-compare label {{display:grid;gap:.25rem}}
 </style>
 <nav><a href="/">Cisco 펌웨어 모니터</a></nav>
 <main>

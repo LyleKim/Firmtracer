@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 import httpx
 from sqlalchemy import JSON, Column, MetaData, String, Table, create_engine, select
 
-from firmware.cisco import FAMILIES, catalyst_chapters, concrete_version, index_documents, monitored_documents, parse_release_notes, version_key
+from firmware.cisco import DEVICE_RELEASE_CATALOGS, FAMILIES, catalyst_chapters, concrete_version, index_documents, monitored_documents, parse_release_notes, version_key
 
 LEVELS = {
     "권장": "핵심 변경을 확인하고 정기 업데이트 후보로 검토",
@@ -185,6 +185,29 @@ class Monitor:
         ]
         loaded = await asyncio.gather(*(self.extract(family, doc) for doc in matches))
         return {**snapshot, "documents": snapshot["documents"] | {doc["url"]: doc for doc in loaded}}
+
+    async def load_device_comparison(self, family, before, after):
+        catalog = index_documents(family, await self.fetch(DEVICE_RELEASE_CATALOGS[family][1]))
+        low, high = sorted((version_key(before), version_key(after)))
+        documents = [
+            doc for doc in catalog
+            if concrete_version(family, doc.label, before)
+            or concrete_version(family, doc.label, after)
+            or low[:2] <= version_key(doc.label)[:2] <= high[:2]
+        ]
+        parsed = await asyncio.gather(
+            *(self.extract(family, doc) for doc in documents), return_exceptions=True
+        )
+        failures = []
+        loaded = {}
+        for doc, result in zip(documents, parsed):
+            if isinstance(result, (httpx.HTTPError, ValueError)):
+                failures.append(doc.label)
+            elif isinstance(result, BaseException):
+                raise result
+            else:
+                loaded[doc.url] = result
+        return {"documents": loaded}, failures
 
     async def scan_family(self, family):
         previous = self.store.get(family)

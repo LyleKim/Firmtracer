@@ -245,6 +245,66 @@ decisionForm.addEventListener("submit", async event => {
     }
 });
 
+function addReleaseComparison(card, jobId, device, simulation) {
+    const before = device.verified_inventory?.current_version || simulation?.version;
+    if (!(device.family || ["PT8200", "IR1101"].includes(device.model)) || !before) {
+        addText(card, "p", "릴리스 비교에는 지원 제품군과 확인된 기준 버전이 필요합니다.");
+        return;
+    }
+
+    const compareForm = document.createElement("form");
+    compareForm.className = "release-compare";
+    const baseline = device.verified_inventory?.current_version ? "인벤토리 운영 버전" : ".pkt 부팅 버전";
+    addText(compareForm, "p", `비교 기준 · ${baseline} ${before}`);
+    const label = addText(compareForm, "label", "비교할 릴리스");
+    const input = document.createElement("input");
+    input.required = true;
+    input.maxLength = 40;
+    input.autocomplete = "off";
+    label.append(input);
+    const options = document.createElement("datalist");
+    options.id = `release-options-${device.device_id}`;
+    input.setAttribute("list", options.id);
+    for (const comparison of simulation?.comparisons ?? []) {
+        if (comparison.release === before) continue;
+        const option = document.createElement("option");
+        option.value = comparison.release;
+        if (comparison.recommendation) option.label = "Cisco 제품군 권장 후보";
+        options.append(option);
+    }
+    compareForm.append(options);
+    const button = addText(compareForm, "button", "비교");
+    button.type = "submit";
+    const status = document.createElement("p");
+    status.setAttribute("role", "status");
+    const content = document.createElement("div");
+    card.append(compareForm, status, content);
+    compareForm.addEventListener("submit", async event => {
+        event.preventDefault();
+        button.disabled = input.disabled = true;
+        status.textContent = "Cisco 릴리스 노트 비교 중…";
+        content.replaceChildren();
+        const query = new URLSearchParams({target: input.value.trim()});
+        const url = `/api/analyses/${encodeURIComponent(jobId)}/devices/${encodeURIComponent(device.device_id)}/compare?${query}`;
+        try {
+            const response = await fetch(url, {signal: AbortSignal.timeout(90000)});
+            if (!response.ok) {
+                const error = await response.json().catch(() => null);
+                throw new Error(error?.detail || "릴리스 비교 결과를 불러오지 못했습니다.");
+            }
+            content.innerHTML = await response.text();
+            const diff = content.querySelector("details.diff");
+            if (diff) diff.open = false;
+            status.textContent = "릴리스 비교 완료";
+        } catch (error) {
+            status.textContent = error.name === "TimeoutError"
+                ? "비교 시간이 초과됐습니다. 다시 시도하세요." : error.message;
+        } finally {
+            button.disabled = input.disabled = false;
+        }
+    });
+}
+
 function showResults(job) {
     const topology = job.stages.load_topology?.topology;
     const devices = job.stages.identify_devices?.identified;
@@ -330,6 +390,7 @@ function showResults(job) {
                 addText(card, "p", "이 부팅 이미지에서 모델과 버전을 확인하지 못했습니다.");
             }
         }
+        if (!simulatedEndpoint) addReleaseComparison(card, job.id, device, simulation);
         const evidenceDetails = document.createElement("details");
         evidenceDetails.className = "evidence";
         addText(evidenceDetails, "summary", "Cisco 문서 근거");

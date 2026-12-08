@@ -393,6 +393,54 @@ else:
             self.assertIn(section, document["markdown"])
         self.assertIn("fn72510.html", document["markdown"])
 
+    def test_device_release_comparison_uses_uploaded_baseline_and_selected_target(self):
+        self.bundle["devices"] = [{
+            "id": "edge", "name": "Router2", "model": "PT8200",
+            "boot_file": "flash:/c8000be-mono-universalk9.17.06.03a.SPA.pkg",
+        }]
+        self.write(self.topology_file, self.bundle)
+        versions = {"old": "17.6.3a", "first": "17.12.8", "second": "17.15.6"}
+        pages = {
+            "old": "Baseline caveat",
+            "first": "First target fix",
+            "second": "Second target fix",
+        }
+
+        def cisco(request):
+            path = request.url.path
+            if path.endswith("products-release-notes-list.html"):
+                links = "".join(
+                    f'<a href="/{key}.html">Release Notes for Cisco Catalyst 8200, IOS XE {version}</a>'
+                    for key, version in versions.items()
+                )
+                return httpx.Response(200, text=links)
+            key = path[1:-5]
+            if key in versions:
+                return httpx.Response(200, text=f"<main><h2>Resolved Caveats in {versions[key]}</h2>"
+                                      f"<p>{pages[key]}</p></main>")
+            return httpx.Response(404)
+
+        app = create_app(poll_seconds=0, topology_dir=self.topology, transport=httpx.MockTransport(cisco))
+        with TestClient(app) as client:
+            job = self.upload(client)
+            url = f"/api/analyses/{job['id']}/devices/edge/compare"
+            first = client.get(url, params={"target": "17.12.8"})
+            second = client.get(url, params={"target": "17.15.6"})
+            same = client.get(url, params={"target": "17.6.3a"})
+            missing = client.get(url, params={"target": "17.18.1"})
+        self.assertEqual(first.status_code, 200, first.text)
+        self.assertEqual(second.status_code, 200, second.text)
+        self.assertIn("17.6.3a → 17.12.8", first.text)
+        self.assertIn("17.6.3a → 17.15.6", second.text)
+        self.assertIn('class="diff-removed"', first.text)
+        self.assertIn('class="diff-added"', first.text)
+        self.assertIn("First target fix", first.text)
+        self.assertNotIn("Second target fix", first.text)
+        self.assertIn("Second target fix", second.text)
+        self.assertIn("https://www.cisco.com/second.html", second.text)
+        self.assertEqual(same.status_code, 422)
+        self.assertEqual(missing.status_code, 404)
+
     def test_uploaded_lab_inventory_binds_pid_specific_evidence(self):
         self.bundle["devices"] = [{"id": "edge", "name": "Router2", "model": "PT8200",
                                    "boot_file": "flash:/c8000be-mono-universalk9.17.06.03a.SPA.pkg"}]
