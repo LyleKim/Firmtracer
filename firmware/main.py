@@ -11,13 +11,14 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 
-from firmware.analysis_ui import BASE_STYLES, render_analysis
+from firmware.analysis_ui import render_analysis
 from firmware.assessment import (
     MAX_UPLOAD_BYTES, AssessmentError, AssessmentJobs, DeviceAssessment, ExecutableTopologyExtractor,
     LocalTopologyExtractor,
 )
 from firmware.cisco import FAMILIES, VERSION
 from firmware.guidance import CiscoGuidance
+from firmware.diff_ui import DIFF_STYLES
 from firmware.monitor import Monitor, Store, compare, release_versions, releases
 from firmware.summary import DEFAULT_MODEL, Summarizer
 
@@ -171,7 +172,9 @@ def create_app(
                 error = str(exc.detail)
         recommendations = (result["guidance"]["recommendations"] if result
                            else await request.app.state.guidance.recommendations(family))
-        return render(family, monitor.store.get(family), before, after, result, error, recommendations)
+        analysis_url = next((route.path for route in app.routes if route.name == "analyses_ui"), None)
+        return render(family, monitor.store.get(family), before, after, result, error, recommendations,
+                      analysis_url=analysis_url)
 
     return app
 
@@ -316,80 +319,164 @@ def render_diff(result):
     <p><small>수집된 중간 버전 {escape(middle)} · {sources}</small></p></details>"""
 
 
-def render(family, snapshot, before, after, result, error, recommendations):
-    tabs = " · ".join(
-        f'<strong>{escape(name)}</strong>' if key == family else link(f"/?family={key}", name)
+def render(family, snapshot, before, after, result, error, recommendations, *, analysis_url=None):
+    tabs = "".join(
+        f'<a href="/?family={key}"'
+        + (' aria-current="page"' if key == family else '')
+        + f'>{escape(name)}</a>'
         for key, (name, _) in FAMILIES.items()
     )
     versions = release_versions(snapshot)
     options = "".join(f'<option value="{escape(version, quote=True)}">' for version in versions)
-    status = escape(snapshot.get("checked_at", "첫 수집 대기 중"))
+    checked_at = snapshot.get("checked_at")
+    status = escape(checked_at.replace("T", " ").replace("+00:00", " UTC")) if checked_at else "첫 수집 대기 중"
+    family_name, catalog_url = FAMILIES[family]
+    analysis_link = link(analysis_url, ".pkt 장비 분석") if analysis_url else ""
     problems = "".join(f"<li>{escape(message)}</li>" for message in snapshot["errors"])
     problem_list = f"<details><summary>수집 오류 {len(snapshot['errors'])}건</summary><ul>{problems}</ul></details>" if problems else ""
     recommended_versions = {version for row in recommendations["rows"] or [] for version in row["versions"]}
-    event_cards = ""
+    event_cards = []
     for event in snapshot["events"][:10]:
         rec = event["recommendation"]
         evidence = item_list([rec["evidence"]]) if rec["evidence"] else ""
         recommended = ' <span class="guidance-tag">Cisco 권장</span>' if event["version"] in recommended_versions else ""
-        event_cards += f"""
-        <details><summary>{EVENT_LABELS[event['kind']]} · {escape(event['version'])} · 예비 등급 {rec['grade']}{recommended}</summary>
-        <p>{rec['action']} · {link(event['source'])}</p>{evidence}
-        <h3>추가</h3>{item_list(event['added'])}<h3>삭제</h3>{item_list(event['removed'])}</details>"""
-    comparison_html = f'<p role="alert">{escape(error)}</p>' if error else ""
+        event_cards.append(f"""
+        <details class="event"><summary><strong>{escape(event['version'])}</strong>
+        <span>{EVENT_LABELS[event['kind']]} · 예비 등급 {escape(rec['grade'])}</span>{recommended}</summary>
+        <div class="event-body"><p>{escape(rec['action'])} · {link(event['source'])}</p>{evidence}
+        <h3>추가</h3>{item_list(event['added'])}<h3>삭제</h3>{item_list(event['removed'])}</div></details>""")
+    comparison_html = f'<p class="error" role="alert">{escape(error)}</p>' if error else ""
     if result:
         comparison_html = f"""
-        <h3>{escape(result['from'])} → {escape(result['to'])}</h3>
-        {render_guidance(result)}
-        {render_summary(result['summary'])}
-        <p><small>{escape(result['coverage'])}</small></p>
-        {render_diff(result)}"""
-    general_guidance = render_recommendations(recommendations) if not result else ""
+        <section class="panel" aria-labelledby="result-title">
+          <h2 id="result-title">비교 결과</h2>
+          <p class="version-pair">{escape(result['from'])} <span aria-label="에서">→</span> {escape(result['to'])}</p>
+          {render_summary(result['summary'])}
+          {render_diff(result)}
+          <p class="muted">{escape(result['coverage'])}</p>
+          {render_guidance(result)}
+        </section>"""
+    general_guidance = "" if result else f"""
+      <details class="recommendations"><summary>Cisco 권장 릴리스</summary>
+      {render_recommendations(recommendations)}</details>"""
+    events = "".join(event_cards) or (
+        "<p class='muted'>감지된 변경이 아직 없습니다. 첫 수집 이후 새 릴리스와 문서 개정이 여기에 표시됩니다.</p>"
+    )
     return f"""<!doctype html>
-<html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<html lang="ko">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Cisco 펌웨어 모니터</title>
 <style>
-{BASE_STYLES}
-.brief{{background:#f2f6fa;border-left:3px solid #07569c;padding:.25rem 1rem}}
+:root{{--ink:#15253a;--muted:#475c72;--line:#d9e2eb;--accent:#124d91;--surface:#fff;--canvas:#f2f6fa}}
+*{{box-sizing:border-box}}
+body{{margin:0;background:var(--canvas);color:var(--ink);font:16px/1.6 system-ui,sans-serif}}
+a{{color:var(--accent);text-underline-offset:.2em}}
+:focus-visible{{outline:3px solid #1967bd;outline-offset:3px}}
+h1,h2,h3,h4{{line-height:1.3}}
+h1{{margin:.35rem 0 1rem;font-size:clamp(1.75rem,4vw,2.65rem);letter-spacing:-.04em}}
+h2{{margin:0 0 .75rem;font-size:1.25rem;letter-spacing:-.025em}}
+p{{margin:.65rem 0;overflow-wrap:anywhere}}
+li,summary{{overflow-wrap:anywhere}}
+summary{{cursor:pointer}}
+small,.muted{{color:var(--muted)}}
+.shell{{width:min(72rem,100% - 2rem);margin-inline:auto}}
+.skip{{position:absolute;top:.5rem;left:1rem;background:white;padding:.5rem;transform:translateY(-160%);z-index:1}}
+.skip:focus{{transform:none}}
+.masthead{{background:#102641;color:#fff}}
+.topbar{{padding:1rem 0 0;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.75rem}}
+.brand{{font-weight:700;letter-spacing:.03em}}
+.masthead a{{color:#e3eeff}}
+.family-nav{{display:flex;flex-wrap:wrap;gap:.35rem;padding-bottom:.85rem}}
+.family-nav a{{padding:.45rem .75rem;border-radius:.4rem;text-decoration:none;font-size:.9rem}}
+.family-nav a:hover{{background:#243e5f}}
+.family-nav [aria-current]{{background:#e8f1ff;color:#102641;font-weight:700}}
+.family-nav [aria-current]:hover{{background:#d1e4ff}}
+.masthead :focus-visible{{outline-color:#b8d7ff}}
+main{{padding-block:1.4rem}}
+.workspace{{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr);gap:1rem;align-items:start}}
+.panel{{min-width:0;background:var(--surface);border:1px solid var(--line);border-radius:.75rem;padding:clamp(1rem,3vw,1.5rem)}}
+main > .panel,#comparison-result:not(:empty){{margin-top:1rem}}
+.compare-form{{display:grid;grid-template-columns:repeat(2,minmax(0,1fr)) auto;gap:.75rem;align-items:end}}
+.compare-form label{{display:grid;gap:.3rem;font-weight:650}}
+input,button{{font:inherit;border:1px solid #8498ae;border-radius:.4rem;min-height:2.75rem;padding:.5rem .72rem}}
+input{{width:100%;min-width:0;background:#fff;color:var(--ink);font-family:ui-monospace,monospace}}
+button{{cursor:pointer;background:white;color:var(--accent);font-weight:700}}
+button:hover{{background:#edf4fd}}
+.primary{{background:var(--accent);border-color:var(--accent);color:white}}
+.primary:hover{{background:#0d3d75}}
+.collection-data{{margin:.7rem 0 1rem;display:grid;gap:.65rem}}
+.collection-data dt{{color:var(--muted);font-size:.86rem}}
+.collection-data dd{{margin:0;font-weight:650;overflow-wrap:anywhere}}
+.collection-actions{{display:flex;gap:.75rem;align-items:center;flex-wrap:wrap}}
+.recommendations{{margin-top:1rem;border-top:1px solid var(--line);padding-top:.75rem}}
+.error{{color:#802319;background:#fff1ee;padding:.7rem;border-radius:.4rem}}
+.version-pair{{font:700 clamp(1rem,3vw,1.38rem)/1.5 ui-monospace,monospace}}
+.brief{{background:#edf5ff;border-left:3px solid #1257a1;padding:.45rem 1rem;margin:.9rem 0}}
 .brief li{{margin:.6rem 0}}
-.guidance{{background:#f5f7fa;border:1px solid #cad4dd;padding:.6rem 1rem;margin-bottom:1rem;border-radius:.45rem}}
+.guidance{{background:#f5f8fa;border:1px solid var(--line);padding:.6rem 1rem;margin-top:1rem;border-radius:.45rem}}
 .guidance h3,.guidance h4{{margin:.55rem 0}}
 .guidance ul{{margin:.35rem 0;padding-left:1.35rem}}
-.guidance p{{margin:.4rem 0}}
-.security-version{{margin-top:.5rem}}
 .guidance-tag{{display:inline-block;background:#e3efff;color:#174472;border-radius:.3rem;padding:.05rem .45rem;margin-right:.35rem;font-weight:650}}
 .guidance-tag.danger{{background:#ffe3de;color:#861c14}}
-details{{margin:.6rem 0}} summary{{cursor:pointer}} li{{overflow-wrap:anywhere}} small{{color:#415368}}
-.diff{{border:1px solid #cad4dd;border-radius:.45rem}}
-.diff summary{{padding:.65rem .85rem;font-weight:650}}
-.diff summary span{{margin-left:.6rem;color:#415368;font-variant-numeric:tabular-nums}}
-.diff>p{{margin:.6rem .85rem}}
-.diff-view{{overflow-x:auto}}
-.diff-grid{{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));min-width:32rem}}
-.diff-head{{background:#eef2f6}}
-.diff-head>div{{display:flex;justify-content:space-between;gap:.5rem;padding:.55rem .75rem}}
-.diff-grid>*+*{{border-left:1px solid #cad4dd}}
-.diff-grid ul{{padding:0;margin:0;list-style:none}}
-.diff-category{{font-size:.85rem;margin:0;padding:.3rem .75rem;border-block:1px solid #cad4dd;background:#f6f8fa}}
-.diff-grid li{{display:grid;grid-template-columns:1rem minmax(0,1fr);gap:.4rem;padding:.4rem .65rem;border-bottom:1px solid #cad4dd66}}
-.diff-sign{{font:700 1rem/1.6 ui-monospace,monospace}}
-.diff-removed{{background:#ffebe9;color:#70211f}}
-.diff-added{{background:#e6ffec;color:#114527}}
-.diff-grid .diff-empty{{display:block;background:#fafbfc;color:#536275}}
-.diff-version{{display:block}}
+.event{{border-top:1px solid var(--line)}}
+.event summary{{padding:.75rem .15rem}}
+.event summary span{{margin-inline:.55rem;color:var(--muted)}}
+.event-body{{padding:0 .25rem .75rem}}
+footer{{padding-bottom:1.5rem;font-size:.9rem}}
+{DIFF_STYLES}
+@media(max-width:45rem){{.workspace{{grid-template-columns:1fr}}}}
+@media(max-width:32rem){{
+  .compare-form{{grid-template-columns:1fr}}
+  .diff-grid{{min-width:0}}
+  .diff-head>div{{flex-wrap:wrap}}
+  .diff-grid li{{padding:.35rem;gap:.2rem}}
+}}
 </style>
-<h1>Cisco 펌웨어 모니터</h1><nav>{tabs} · <a href="/analyses">.pkt 장비 분석</a></nav>
-<p><small>최근 확인 {status} · 수집 버전 {len(versions)}개</small></p>
-<form method="post" action="/scan/{family}"><button>지금 확인</button> {link(FAMILIES[family][1], "Cisco 릴리스 목록")}</form>
-{problem_list}
-{general_guidance}
-<section><h2>버전 비교</h2><form>
-<input type="hidden" name="family" value="{family}">
-<label>기준 <input name="before" list="versions" maxlength="40" value="{escape(before, quote=True)}" required></label>
-<label>목표 <input name="after" list="versions" maxlength="40" value="{escape(after, quote=True)}" required></label>
-<datalist id="versions">{options}</datalist><button>비교</button></form>{comparison_html}</section>
-<section><h2>감지된 변경</h2>{event_cards or '<p>첫 수집을 기준으로 이후 릴리스와 문서 변경이 표시됩니다.</p>'}</section>
-<p><a href="/docs">API 문서</a></p></html>"""
+</head>
+<body>
+<a class="skip" href="#main">본문으로 건너뛰기</a>
+<header class="masthead">
+  <div class="shell">
+    <div class="topbar"><span class="brand">Firmtracer</span>{analysis_link}</div>
+    <h1>Cisco 펌웨어 모니터</h1>
+    <nav class="family-nav" aria-label="장비군">{tabs}</nav>
+  </div>
+</header>
+<main id="main" class="shell">
+  <div class="workspace">
+    <section class="panel" aria-labelledby="compare-title">
+      <h2 id="compare-title">릴리스 비교</h2>
+      <p class="muted" id="compare-help">{escape(family_name)} 버전을 목록에서 선택하거나 직접 입력하세요.</p>
+      <form class="compare-form" action="/#comparison-result" aria-describedby="compare-help">
+        <input type="hidden" name="family" value="{family}">
+        <label>기준 버전 <input name="before" list="versions" maxlength="40" value="{escape(before, quote=True)}" required></label>
+        <label>목표 버전 <input name="after" list="versions" maxlength="40" value="{escape(after, quote=True)}" required></label>
+        <datalist id="versions">{options}</datalist><button class="primary">비교</button>
+      </form>
+      {general_guidance}
+    </section>
+    <section class="panel" aria-labelledby="collection-title">
+      <h2 id="collection-title">수집 상태</h2>
+      <dl class="collection-data">
+        <div><dt>최근 확인</dt><dd>{status}</dd></div>
+        <div><dt>수집된 릴리스</dt><dd>{len(versions)}개</dd></div>
+      </dl>
+      <div class="collection-actions">
+        <form method="post" action="/scan/{family}"><button>지금 수집</button></form>
+        {link(catalog_url, "Cisco 릴리스 목록")}
+      </div>
+      {problem_list}
+    </section>
+  </div>
+  <div id="comparison-result" tabindex="-1">{comparison_html}</div>
+  <section class="panel" aria-labelledby="events-title">
+    <h2 id="events-title">최근 감지된 변경</h2>{events}
+  </section>
+</main>
+<footer class="shell"><a href="/docs">API 문서</a></footer>
+</body>
+</html>"""
 
 
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
