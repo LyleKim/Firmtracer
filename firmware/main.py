@@ -1,6 +1,8 @@
 import asyncio
 import json
 import os
+from datetime import datetime, timezone
+from hmac import compare_digest
 from contextlib import asynccontextmanager, suppress
 from html import escape
 from pathlib import Path
@@ -8,13 +10,15 @@ from typing import Literal
 
 import httpx
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Query, Request, Response, UploadFile
+from fastapi import FastAPI, Header, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError
 
+from firmware.archive_assist import ArchiveAssist
 from firmware.analysis_ui import BASE_STYLES, render_analysis
 from firmware.assessment import (
-    MAX_UPLOAD_BYTES, AssessmentError, AssessmentJobs, DeviceAssessment, ExecutableTopologyExtractor,
-    LocalTopologyExtractor,
+    MAX_LOCAL_JSON_BYTES, MAX_UPLOAD_BYTES, AssessmentError, AssessmentJobs, DeviceAssessment,
+    ExecutableTopologyExtractor, LabInventory, LocalTopologyExtractor,
 )
 from firmware.cisco import FAMILIES, VERSION
 from firmware.guidance import CiscoGuidance
@@ -22,6 +26,15 @@ from firmware.monitor import Monitor, Store, compare, release_versions, releases
 from firmware.summary import DEFAULT_MODEL, Summarizer
 
 Family = Literal["nexus", "catalyst", "ucs"]
+
+
+class PlanDecision(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    revision: str = Field(pattern=r"^[a-f0-9]{64}$")
+    decision: Literal["approve", "reject"]
+    checks_confirmed: StrictBool = False
+
+
 CATEGORY_LABELS = {
     "history": "릴리스 이력", "security": "보안", "known": "알려진 문제",
     "fixed": "수정된 문제", "upgrade": "업그레이드", "compatibility": "호환성",
@@ -33,6 +46,7 @@ EVENT_LABELS = {"new_release": "새 릴리스", "document_revision": "문서 개
 def create_app(
     database_url=None, poll_seconds=3600, transport=None, groq_key=None, groq_model=DEFAULT_MODEL,
     *, topology_dir=None, inventory_dir=None, applicability_file=None, topology_extractor=None,
+    assessment_groq=False, approval_token=None,
 ):
     @asynccontextmanager
     async def lifespan(app):
@@ -48,6 +62,7 @@ def create_app(
                 monitor, app.state.guidance,
                 topology_extractor if topology_extractor is not None else LocalTopologyExtractor(topology_dir),
                 inventory_dir, applicability_file,
+                ArchiveAssist(client, groq_key, groq_model) if assessment_groq else None,
             )
             app.state.assessments = AssessmentJobs(assessment.graph)
             worker = asyncio.create_task(app.state.assessments.run())
@@ -68,7 +83,8 @@ def create_app(
     app = FastAPI(title="Cisco 펌웨어 모니터", lifespan=lifespan)
 
     @app.post("/api/analyses", status_code=202)
-    async def upload_topology(request: Request, response: Response, file: UploadFile):
+    async def upload_topology(request: Request, response: Response, file: UploadFile,
+                              inventory: UploadFile | None = None):
         try:
             if not (file.filename or "").lower().endswith(".pkt"):
                 raise HTTPException(422, "pkt_file_required")
@@ -79,14 +95,26 @@ def create_app(
                 raise HTTPException(413, "pkt_file_too_large")
             if not packet:
                 raise HTTPException(422, "pkt_file_empty")
+            lab_inventory = None
+            if inventory is not None:
+                raw = await inventory.read(MAX_LOCAL_JSON_BYTES + 1)
+                if len(raw) > MAX_LOCAL_JSON_BYTES:
+                    raise HTTPException(413, "lab_inventory_too_large")
+                try:
+                    lab_inventory = LabInventory.model_validate_json(raw)
+                except ValidationError as exc:
+                    raise HTTPException(422, "lab_inventory_invalid") from exc
             try:
-                job = request.app.state.assessments.submit(packet)
+                job = request.app.state.assessments.submit(packet, lab_inventory)
             except AssessmentError as exc:
-                raise HTTPException(503, str(exc)) from exc
+                status = 422 if str(exc) == "lab_inventory_hash_mismatch" else 503
+                raise HTTPException(status, str(exc)) from exc
             response.headers["Location"] = f"/api/analyses/{job['id']}"
             return job
         finally:
             await file.close()
+            if inventory is not None:
+                await inventory.close()
 
     @app.get("/api/analyses/{analysis_id}")
     async def analysis_status(request: Request, analysis_id: str):
@@ -94,6 +122,27 @@ def create_app(
         if job is None:
             raise HTTPException(404, "analysis_not_found")
         return job
+
+    @app.post("/api/analyses/{analysis_id}/decision")
+    async def decide_plan(request: Request, analysis_id: str, decision: PlanDecision,
+                          authorization: str = Header(default="")):
+        if not approval_token:
+            raise HTTPException(503, "approval_not_configured")
+        if not compare_digest(authorization.encode(), f"Bearer {approval_token}".encode()):
+            raise HTTPException(401, "approval_authentication_failed")
+        job = request.app.state.assessments.jobs.get(analysis_id)
+        if job is None:
+            raise HTTPException(404, "analysis_not_found")
+        plan = job["stages"].get("assess_devices", {}).get("update_plan")
+        if job["status"] != "completed" or not plan or plan["status"] != "awaiting_approval":
+            raise HTTPException(409, "plan_not_awaiting_approval")
+        if plan["revision"] != decision.revision:
+            raise HTTPException(409, "plan_revision_mismatch")
+        if decision.decision == "approve" and not decision.checks_confirmed:
+            raise HTTPException(422, "manual_checks_required")
+        plan["status"] = "approved" if decision.decision == "approve" else "rejected"
+        plan["decided_at"] = datetime.now(timezone.utc).isoformat()
+        return {"status": plan["status"], "revision": plan["revision"], "decided_at": plan["decided_at"]}
 
     @app.get("/api/families")
     def families():
@@ -424,4 +473,6 @@ app = create_app(
     inventory_dir=configured_path("FIRMTRACER_INVENTORY_DIR"),
     applicability_file=configured_path("FIRMTRACER_APPLICABILITY_FILE"),
     topology_extractor=configured_converter(),
+    assessment_groq=os.getenv("FIRMTRACER_ASSESSMENT_GROQ") == "1",
+    approval_token=os.getenv("FIRMTRACER_APPROVAL_TOKEN"),
 )
